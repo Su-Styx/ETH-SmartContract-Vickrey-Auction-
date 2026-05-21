@@ -1,0 +1,322 @@
+// SPDX-License-Identifier: GPL-3.0
+pragma solidity 0.8.21;
+
+import "@openzeppelin/contracts/token/ERC721/IERC721.sol";
+import "@openzeppelin/contracts/security/ReentrancyGuard.sol";
+
+contract VickreyAuction is ReentrancyGuard {
+
+    /*//////////////////////////////////////////////////////////////
+                            VARIABLES
+    //////////////////////////////////////////////////////////////*/
+
+    address payable public seller;
+    uint private reservePrice;
+
+    // NFT
+    address public nftContractAddress;
+    uint public tokenID;
+    IERC721 public nftContract;
+    bool nftClaimed = true;   // NFT has been received by winner
+    bool nftReceived = false;
+
+    // Bid tracking
+    address private highestBidder = address(0);
+    uint private highestBid = 0;
+    uint private secondHighestBid = 0;
+
+    // Timers
+    uint private endBiddingTime;
+    uint private endRevealingTime;
+    uint private endWithdrawTime;
+
+    // State
+    bool public ended = false;
+    uint public bidCount;
+
+    /*//////////////////////////////////////////////////////////////
+                            AUCTION PHASES
+    //////////////////////////////////////////////////////////////*/
+
+    bool nftReceiptPhase = false;
+    bool isBiddingLive   = false;
+    bool isRevealLive    = false;
+    bool hasAuctionEnded = false;
+    bool isWithdrawLive  = false;
+
+    /*//////////////////////////////////////////////////////////////
+                            STRUCTS & MAPPINGS
+    //////////////////////////////////////////////////////////////*/
+
+    struct Bid {
+        bytes32 sealedBid;
+        uint depositAmnt;
+    }
+
+    mapping(address => Bid)  public bids;
+    mapping(address => uint) public depositsToReturn;
+
+    /*//////////////////////////////////////////////////////////////
+                            EVENTS
+    //////////////////////////////////////////////////////////////*/
+
+    event WinnerAnnoucement(address _winner, uint _amountToPay);
+    event AuctionEnded(string _endedMessage);
+    event NoWinner(string _noWinnerMessage);
+    event NFTDeposited(address _seller, uint _tokenID);
+    event AuctionStarted(uint _endBiddingTime, uint _endRevealingTime);
+    event WinnerPaymentAndNFTReceived(address _winner, uint _finalAmountPaid);
+    event SellerWithdrewFunds(address _seller, uint _amount);
+
+    /*//////////////////////////////////////////////////////////////
+                            MODIFIERS
+    //////////////////////////////////////////////////////////////*/
+
+    modifier onlyBefore(uint _time) {
+        require(block.timestamp < _time, "Too Late");
+        _;
+    }
+
+    modifier onlyAfter(uint _time) {
+        require(block.timestamp > _time, "Too Early");
+        _;
+    }
+
+    modifier onlyBeforeAndActive(uint _time, bool _isActive) {
+        require(block.timestamp < _time, "Too Late");
+        require(_isActive == true, "Phase ended");
+        _;
+    }
+
+    modifier isActive(bool _isActive) {
+        require(_isActive == true, "Phase ended");
+        _;
+    }
+
+    modifier onlySeller() {
+        require(msg.sender == seller, "Only seller can call this");
+        _;
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                            CONSTRUCTOR
+    //////////////////////////////////////////////////////////////*/
+
+    constructor(
+        uint _reserve,
+        address _nftContractAddress,
+        uint _tokenID
+    ) {
+        nftContractAddress = _nftContractAddress;
+        nftContract = IERC721(nftContractAddress);
+        tokenID = _tokenID;
+        seller = payable(msg.sender);
+
+        require(_reserve > 0, "Reserve price must be greater than zero");
+        require(nftContract.ownerOf(tokenID) == seller, "Seller must own NFT");
+
+        bidCount = 0;
+        reservePrice = _reserve;
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                        NFT DEPOSIT
+    //////////////////////////////////////////////////////////////*/
+
+    function depositNFT(
+        uint _biddingDurationMinutes,
+        uint _revealDurationMinutes
+    ) external onlySeller {
+        require(!nftReceived, "NFT already deposited");
+        require(nftContract.ownerOf(tokenID) == seller, "Seller must own NFT");
+
+        nftContract.transferFrom(seller, address(this), tokenID);
+        nftReceived = true;
+
+        isBiddingLive  = true;
+        endBiddingTime = block.timestamp + (_biddingDurationMinutes * 1 minutes);
+        endRevealingTime = endBiddingTime + (_revealDurationMinutes * 1 minutes);
+        endWithdrawTime  = endRevealingTime + 5 minutes; // 5 mins for testing; use 12 hours in prod
+
+        emit NFTDeposited(seller, tokenID);
+        emit AuctionStarted(endBiddingTime, endRevealingTime);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                        BIDDING PHASE
+    //////////////////////////////////////////////////////////////*/
+
+    /// @notice Runs client-side (pure) to compute a 32-byte sealed bid hash
+    function sealBid(
+        uint _bidPrice,
+        string calldata _secret,
+        address _userAddress
+    ) public pure returns (bytes32) {
+        return keccak256(abi.encode(_bidPrice, _secret, _userAddress));
+    }
+
+    /// @notice Submit a sealed bid with an exact reserve price deposit
+    function submitBid(bytes32 _sealedBid)
+        public
+        payable
+        onlyBefore(endBiddingTime)
+        isActive(isBiddingLive)
+    {
+        require(msg.sender != seller,                      "Auction host cannot bid");
+        require(msg.value > 0,                             "Cannot bid nothing");
+        require(msg.value == reservePrice,                 "Deposit must equal reserve price");
+        require(bids[msg.sender].sealedBid == 0,           "You can only bid once");
+
+        bids[msg.sender] = Bid({
+            sealedBid:   _sealedBid,
+            depositAmnt: msg.value
+        });
+        bidCount += 1;
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                        REVEAL PHASE
+    //////////////////////////////////////////////////////////////*/
+
+    function revealBid(
+        uint _bidAmount,
+        string calldata _secret,
+        address _userAddress
+    )
+        public
+        onlyAfter(endBiddingTime)
+        onlyBefore(endRevealingTime)
+    {
+        require(msg.sender == _userAddress,            "Sender does not match reveal address");
+        require(_bidAmount > 0,                        "Bid must be greater than 0");
+        require(_bidAmount >= reservePrice,            "Bid must meet reserve price");
+
+        Bid storage tempBid = bids[msg.sender];
+        require(
+            tempBid.sealedBid == keccak256(abi.encode(_bidAmount, _secret, _userAddress)),
+            "Reveal hash does not match stored bid"
+        );
+
+        depositsToReturn[msg.sender] = tempBid.depositAmnt;
+
+        if (_bidAmount > secondHighestBid) {
+            if (_bidAmount > highestBid) {
+                secondHighestBid = highestBid;
+                highestBid       = _bidAmount;
+                highestBidder    = msg.sender;
+            } else if (_bidAmount < highestBid) {
+                secondHighestBid = _bidAmount;
+            }
+        }
+
+        tempBid.sealedBid = 0;
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                        END AUCTION PHASE
+    //////////////////////////////////////////////////////////////*/
+
+    function endAuction()
+        public
+        onlySeller
+        onlyAfter(endRevealingTime)
+        nonReentrant
+    {
+        require(!hasAuctionEnded, "Auction already ended");
+        hasAuctionEnded = true;
+
+        if (highestBid >= reservePrice) {
+            emit WinnerAnnoucement(highestBidder, secondHighestBid - reservePrice);
+        } else {
+            nftContract.transferFrom(address(this), seller, tokenID);
+            nftClaimed = true;
+            emit NoWinner(
+                "No valid bids. Deposits claimable by seller after window. NFT returned."
+            );
+        }
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                        WITHDRAW PHASE
+    //////////////////////////////////////////////////////////////*/
+
+    function withdraw()
+        public
+        onlyAfter(endRevealingTime)
+        onlyBefore(endWithdrawTime)
+        nonReentrant
+    {
+        require(hasAuctionEnded, "Auction has not ended yet");
+
+        uint returnAmnt = depositsToReturn[msg.sender];
+        require(returnAmnt == reservePrice, "Nothing to withdraw");
+
+        depositsToReturn[msg.sender] = 0;
+        payable(msg.sender).transfer(returnAmnt);
+    }
+
+    function claimNFT()
+        public
+        payable
+        onlyAfter(endRevealingTime)
+        onlyBefore(endWithdrawTime)
+        nonReentrant
+    {
+        require(msg.sender == highestBidder, "Only highest bidder can claim");
+        require(hasAuctionEnded,             "Auction not ended yet");
+
+        // Vickrey rule: winner pays second-highest bid minus reserve
+        uint paymentDue;
+        if (secondHighestBid > reservePrice) {
+            paymentDue = secondHighestBid - reservePrice;
+        } else {
+            paymentDue = 0; // sole valid bidder pays nothing above reserve
+        }
+
+        require(msg.value == paymentDue, "Incorrect payment amount");
+
+        nftContract.transferFrom(address(this), msg.sender, tokenID);
+        nftClaimed = true;
+
+        emit WinnerPaymentAndNFTReceived(msg.sender, secondHighestBid);
+    }
+
+    function sellerWinWithdraw() external onlySeller nonReentrant {
+        require(nftClaimed, "NFT has not been claimed by winner yet");
+
+        uint amount;
+        if (secondHighestBid == 0) {
+            // Sole bidder: seller receives reserve
+            amount = reservePrice;
+        } else {
+            // Vickrey: seller receives second-highest bid
+            amount = secondHighestBid;
+        }
+
+        seller.transfer(amount);
+        emit SellerWithdrewFunds(seller, amount);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                        CLOSING PHASE
+    //////////////////////////////////////////////////////////////*/
+
+    function finalizeAuction() external onlySeller onlyAfter(endWithdrawTime) {
+        closeAuction();
+    }
+
+    function closeAuction() internal onlyAfter(endWithdrawTime) nonReentrant {
+        // Return NFT to seller if winner never claimed
+        if (highestBidder != address(0) && !nftClaimed) {
+            nftContract.transferFrom(address(this), seller, tokenID);
+            nftClaimed = true;
+        }
+
+        // Sweep any unclaimed deposits to seller
+        if (address(this).balance > 0) {
+            seller.transfer(address(this).balance);
+        }
+
+        emit AuctionEnded("Auction has ended");
+    }
+}
