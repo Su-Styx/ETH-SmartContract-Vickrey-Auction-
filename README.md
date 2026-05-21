@@ -157,22 +157,24 @@ File Placement
 Recommended repository layout:
 
 
+```text
 project-root/
 ├── contracts/
-    └── 1_Storage.sol
-    └── 2_Owner.sol
-    └── 3_Ballot
+│   ├── 1_Storage.sol
+│   ├── 2_Owner.sol
+│   ├── 3_Ballot.sol
 │   └── 4_VickreyAuction.sol
 ├── scripts/
-    └── scripts...deploy_with_ethers.ts
-    └── scripts...ethers-lib.ts
+│   ├── deploy_with_ethers.ts
+│   └── ethers-lib.ts
 ├── tests/
-    └── tests...Ballot_test.sol
-    └── tests...storage.test.js
+│   ├── Ballot_test.sol
+│   └── storage.test.js
 ├── README.md
 ├── remix.config.json
 ├── remix.config1.json
 └── .prettierrc.json
+```
 Licence
 GPL-3.0
 
